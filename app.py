@@ -1339,7 +1339,12 @@ def scan_pullback_long(dfd, idx_ret20=None, P=None):
     near = (-0.5 <= dist_ref <= P["near_atr"]) and px >= v21 - 0.5 * atr
     touched = lo <= v9 + P["touch_atr"] * atr or lo <= v21 + P["touch_atr"] * atr
     held = px >= v21 - 0.25 * atr
-    since_high = 119 - int(np.argmax(dfd["High"].values[-120:]))
+    # 大底＝啟動「之前」均線纏成一團（文中 MRVL：三條線幾乎擰成一股、價格上下來回穿）。
+    # 不能用「距 120 日高點幾天」：回踩買點發生在剛突破之後，那時高點必然就在最近。
+    spr_s = (np.maximum.reduce([e9.values, e21.values, e50.values]) -
+             np.minimum.reduce([e9.values, e21.values, e50.values])) / c.values * 100
+    tangled = int((spr_s[-150:-10] <= 8.0).sum())
+    base_ok = tangled >= 60
     ret20 = (px / float(c.iloc[-21]) - 1) * 100
     rs_ok = None if idx_ret20 is None else bool(ret20 > idx_ret20)
     ck = out["checks"]
@@ -1348,19 +1353,19 @@ def scan_pullback_long(dfd, idx_ret20=None, P=None):
     ck.append((above150, f"在 150 EMA（{v150:.2f}）之上，150 斜率 {slope150:+.1f}%/20日"))
     ck.append((near, f"離 {'9' if ref == v9 else '21'} EMA {dist_ref:+.2f} ATR（≤{P['near_atr']:g}）"))
     ck.append((touched and held, f"回踩到位：最低 {lo:.2f}（≤EMA+{P['touch_atr']:g}ATR 且收盤守住 21 EMA）"))
-    ck.append((since_high >= 30, f"整理 {since_high} 日未創 120 日新高（≥30 視為大底後啟動）"))
+    ck.append((base_ok, f"大底：近 150 日有 {tangled} 日 9/21/50 EMA 纏繞（間距≤8%，≥60 日視為大底後啟動）"))
     if rs_ok is not None:
         ck.append((rs_ok, f"相對強勢：近 20 日 {ret20:+.1f}% vs QQQ {idx_ret20:+.1f}%"))
     out["levels"] = {"ema9": v9, "ema21": v21, "ema50": v50, "ema150": v150, "atr": atr, "adr": adr,
                      "prev_high": float(dfd["High"].iloc[-1]), "prev_low": lo, "spread": spread, "px": px}
     out["flags"] = {"order": order, "fresh": fresh, "cluster": cluster, "above150": above150,
-                    "near": near, "touched": touched and held, "base_days": since_high, "rs": rs_ok}
+                    "near": near, "touched": touched and held, "tangled_days": tangled, "base_ok": base_ok, "rs": rs_ok}
     if not above150:
         out.update(status="⛔ 150 EMA 之下，不做多", prio=6)
     elif not order:
         out.update(status="— 均線尚未多頭排列", prio=5)
     elif near and touched and held:
-        sweet = cluster and (fresh or since_high >= 30)
+        sweet = cluster and (fresh or base_ok)
         out.update(status="🌀 Sweet spot：均線簇聚回踩 9/21 EMA" if sweet else "🌀 回踩 9/21 EMA 到位", prio=1 if sweet else 2)
     elif near:
         out.update(status="👀 接近 9/21 EMA（盤前觀察）", prio=3)
@@ -1403,7 +1408,7 @@ def scan_short(dfd, dfw=None, P=None):
     if anc["high"]:
         levels["高點錨定 VWAP"] = anc["high"]["avwap"]
     above = {k: v for k, v in levels.items() if v >= px - 0.1 * atr}
-    near_name, near_gap = (min(above.items(), key=lambda kv: kv[1])[0], 0.0) if not above else (None, None)
+    near_name, near_gap = None, None          # 價格在所有壓力之上（如拋物線頂）→ 沒有「上方壓力」，不算反彈型態
     if above:
         near_name = min(above, key=lambda k: above[k] - px); near_gap = (above[near_name] - px) / atr
     bounce = bool(bear and near_name is not None and near_gap <= P["bounce_atr"])
@@ -1493,6 +1498,83 @@ def lev_etf_math(move_pct, lev):
             out["inverse_buy_gain"] = (1 / (1 - e) - 1) * 100
     return out
 
+
+
+def ml_phase_text(tr):
+    return {"waiting": "等待突破反轉 K 高點", "triggered": "已觸發", "triggered_live": "盤中已突破（形成中）",
+            "stopped": "已止損", "dip_no_reclaim": "已跌破 9 EMA 未收回", "no_dip": "今日未回踩 9 EMA",
+            "no_bars": "無 15 分鐘資料"}.get(tr.get("phase"), str(tr.get("phase")))
+
+def ml_card_html(symbol, ml, env=None):
+    L, S = ml.get("long", {}), ml.get("short", {})
+    rows = [f"<b>股票分級</b>　{ml.get('grade') or '—'}"]
+    if env:
+        rows.append(f"<b>市場環境</b>　{env.get('label', '—')}")
+        for n in (env.get("notes") or [])[:3]:
+            rows.append(f"<span style='color:#888'>· {n}</span>")
+        if env.get("divergence"):
+            rows.append(f"<span style='color:#b8651b'>⚠ {env['divergence']}</span>")
+    rows.append(f"<b>多頭回踩</b>　{L.get('status', '—')}")
+    for ok, t in L.get("checks", []):
+        c = "#2e7d4f" if ok else "#c0392b"
+        rows.append(f"　　<span style='color:{c};font-weight:700'>{'✓' if ok else '✗'}</span> {t}")
+    tr = L.get("trigger")
+    if tr:
+        txt = f"　　15 分鐘觸發：{ml_phase_text(tr)}"
+        if tr.get("trigger") is not None:
+            txt += f"｜觸發 {tr['trigger']:.2f}／止損 {tr['stop']:.2f}（{tr['stop_pct']:.2f}%）"
+        rows.append(txt)
+    lp = L.get("plan")
+    if lp:
+        rows.append(f"<b>多單計畫</b>　進場 {lp['entry']:.2f}｜止損 {lp['stop']:.2f}｜2R {lp['r'][2]:.2f}｜3R {lp['r'][3]:.2f}｜5R {lp['r'][5]:.2f}")
+        if lp.get("sizing"):
+            rows.append(f"　　{lp['sizing']}")
+    rows.append(f"<b>空頭型態</b>　{S.get('status', '—')}")
+    st5 = S.get("trigger")
+    if st5:
+        txt = f"　　5 分鐘觸發：{st5.get('phase')}"
+        if st5.get("entry") is not None:
+            txt += f"｜進場 {st5['entry']:.2f}／止損 {st5['stop']:.2f}"
+        rows.append(txt)
+    sp = S.get("plan")
+    if sp:
+        rows.append(f"<b>空單計畫</b>　進場 {sp['entry']:.2f}｜止損 {sp['stop']:.2f}（{sp.get('source', '')}）｜3R {sp['r'][3]:.2f}")
+        if sp.get("sizing"):
+            rows.append(f"　　{sp['sizing']}")
+    return ('<div class="metric-card" style="margin-top:8px"><div class="label">🧭 Martin Luk 策略｜'
+            + symbol + '</div><div class="sub" style="line-height:1.85;font-family:\'IBM Plex Mono\',monospace">'
+            + "<br>".join(rows) + "</div></div>")
+
+def ml_tg_lines(ml):
+    if not ml or "error" in ml:
+        return []
+    L = ["", "【Martin Luk 策略】",
+         f"  分級 {ml.get('grade') or '—'}｜多頭：{ml['long'].get('status', '—')}",
+         f"  空頭：{ml['short'].get('status', '—')}"]
+    for key, name in (("long", "多單"), ("short", "空單")):
+        p = ml[key].get("plan")
+        if p:
+            L.append(f"  {name}：進場 {p['entry']:.2f}｜止損 {p['stop']:.2f}｜3R {p['r'][3]:.2f}"
+                     + (f"｜{p['sizing']}" if p.get("sizing") else ""))
+    return L
+
+def ml_prompt_lines(ml):
+    if not ml or "error" in ml:
+        return []
+    L = [f"- Martin Luk 策略：分級 {ml.get('grade') or '—'}"]
+    L.append(f"  - 多頭回踩：{ml['long'].get('status', '—')}")
+    for ok, t in ml["long"].get("checks", []):
+        L.append(f"    - {'✓' if ok else '✗'} {t}")
+    if ml["long"].get("trigger"):
+        L.append(f"    - 15 分鐘觸發：{ml_phase_text(ml['long']['trigger'])}")
+    if ml["long"].get("plan"):
+        p = ml["long"]["plan"]
+        L.append(f"    - 多單計畫：進場 {p['entry']:.2f}、止損 {p['stop']:.2f}、2R {p['r'][2]:.2f}、3R {p['r'][3]:.2f}、5R {p['r'][5]:.2f}")
+    L.append(f"  - 空頭型態：{ml['short'].get('status', '—')}")
+    if ml["short"].get("plan"):
+        p = ml["short"]["plan"]
+        L.append(f"    - 空單計畫：進場 {p['entry']:.2f}、止損 {p['stop']:.2f}（{p.get('source', '')}）、3R {p['r'][3]:.2f}")
+    return L
 
 def calc_rolling_vwap(df, n=20):
     """
@@ -2430,6 +2512,9 @@ def build_analysis_prompt(rank_data, main_tf, trigger_tf,
                       f"{'下方' if r['below_vwap'] else '上方'} {abs(cc/r['vwap']-1)*100:.2f}%")
         if vp:
             L.append("- 量能與位置：" + "｜".join(vp))
+
+        # Martin Luk 策略
+        L.extend(ml_prompt_lines(r.get("ml")))
 
         # 支撐／阻力面板（主時框）
         _s = r.get("srp")
@@ -3394,6 +3479,12 @@ with st.sidebar:
     show_vol  = st.checkbox("成交量副圖",          value=True, key="ov_vol")
     show_srp  = st.checkbox("支撐/阻力面板（含樞軸點）", value=True, key="ov_srp")
 
+    st.markdown("**🧭 Martin Luk 策略**")
+    show_ml   = st.checkbox("策略面板（環境／回踩／空頭型態／盤中觸發）", value=True, key="ov_ml")
+    ml_equity = st.number_input("帳戶淨值 USD（0＝不算股數）", min_value=0.0, value=0.0, step=1000.0, key="ml_eq")
+    ml_risk   = st.number_input("單筆風險 %（常規 0.3）", min_value=0.05, max_value=2.0, value=0.3, step=0.05, key="ml_risk")
+    SIZING.update(equity=ml_equity, risk_pct=ml_risk, base=0.0)
+
     st.markdown("**🎯 斐波那契買點掃描**")
     zz_rev = st.slider("ZigZag 反轉門檻（×日線ATR）", 1.5, 4.0, 2.5, 0.5, key="zz_rev",
                        help="價格自極值反向走超過 N×ATR 才確認一個擺動點；越大越只看大波段。")
@@ -3488,6 +3579,24 @@ tg_msgs_all = []
 rank_data   = []
 setup_results = {}
 
+# ── v2.19 市場環境（一次算好，所有股票共用）──
+ML_ENV, QQQ_RET20 = None, None
+if show_ml:
+    try:
+        _q = drop_forming_bar(fetch_data("QQQ", "2y", "1d", ttl_override=900), "1d")
+        if len(_q) > 21:
+            QQQ_RET20 = float((_q["Close"].iloc[-1] / _q["Close"].iloc[-21] - 1) * 100)
+        _frames = {}
+        for _s in symbols:
+            _d = drop_forming_bar(fetch_data(_s, "2y", "1d", ttl_override=900), "1d")
+            if len(_d) >= 160:
+                _frames[_s] = _d
+        _idx = {"QQQ": _q, "IWM": drop_forming_bar(fetch_data("IWM", "2y", "1d", ttl_override=900), "1d")}
+        ML_ENV = market_environment(breadth_snapshot(_frames), _idx) if _frames else None
+    except Exception as _e:
+        ML_ENV = {"label": f"環境資料錯誤：{type(_e).__name__}", "breadth": None, "index": {},
+                  "divergence": None, "notes": [str(_e)]}
+
 for symbol in symbols:
     st.markdown(f"## 🔷 {symbol}")
 
@@ -3552,6 +3661,23 @@ for symbol in symbols:
             <div style="margin:8px 0 4px">{trend_pill(trend)}</div>
             <div class="sub">ATR {atr_main:.3f}</div>
         </div>""", unsafe_allow_html=True)
+
+    # ── v2.19 Martin Luk 策略面板 ──
+    ml = None
+    if show_ml:
+        try:
+            with st.spinner(f"Martin Luk 策略 {symbol}..."):
+                _dfd = drop_forming_bar(fetch_data(symbol, "2y", "1d", ttl_override=900), "1d")
+                _dfw = drop_forming_bar(fetch_data(symbol, "5y", "1wk", ttl_override=900), "1wk")
+                _df15 = fetch_data(symbol, "60d", "15m", ttl_override=60)
+                _df5 = fetch_data(symbol, "5d", "5m", ttl_override=60)
+                ml = ml_analyze(_dfd, _dfw, _df15, _df5, idx_ret20=QQQ_RET20)
+        except Exception as _e:
+            ml = {"error": f"{type(_e).__name__}: {_e}"}
+    if ml and "error" in ml:
+        st.warning(f"Martin Luk 策略計算失敗：{ml['error']}")
+    elif ml:
+        st.markdown(ml_card_html(symbol, ml, ML_ENV), unsafe_allow_html=True)
 
     # ── v2.18 支撐／阻力面板（量比、量價狀態、最近阻力/支撐、R1–R3/S1–S3、樞軸點）──
     srp = None
@@ -3773,6 +3899,8 @@ for symbol in symbols:
         tg_msg = build_tg_msg(symbol, cascade, resonance,
                                confirm_tfs, trigger_tf, close_val, atr_main,
                                plan_style=plan_style, setup=setup_results.get(symbol), live=live)
+        if ml and "error" not in ml:
+            tg_msg += "\n" + "\n".join(ml_tg_lines(ml))
         tg_msgs_all.append(tg_msg)
 
         # ── v2.4：蒐集排序比較數據（供排行榜與深度分析 Prompt 使用）──
@@ -3793,6 +3921,7 @@ for symbol in symbols:
             "setup": setup_results.get(symbol),
             "live": live,
             "srp": srp,
+            "ml": ml,
             "verdict": build_verdict(cascade, confirm_tfs, trigger_tf, resonance,
                                      setup_results.get(symbol), market_state()),
             "vwap": trig_d.get("vwap"), "vwap_kind": trig_d.get("vwap_kind"),
